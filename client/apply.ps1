@@ -7,6 +7,9 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -LiteralPath $PSScriptRoot
+# The launcher runs from App. Release the inherited directory handle before moving it.
+Set-Location -LiteralPath $root
+[Environment]::CurrentDirectory=$root
 $zip=Join-Path $PSScriptRoot 'release.zip'
 $target=Join-Path $root 'App'
 $backup=Join-Path $root ('App.previous-'+[guid]::NewGuid().ToString('N').Substring(0,8))
@@ -19,6 +22,8 @@ try {
     $lock=[IO.File]::Open((Join-Path $root '.usb-install.lock'),'OpenOrCreate','ReadWrite','None')
     $process=Get-Process -Id $ParentProcess -ErrorAction SilentlyContinue
     if ($process -and !$process.WaitForExit(90000)) {throw 'Close the application'}
+    # GUI launches may not inherit Windows PowerShell's module search path.
+    Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $Expected) {throw 'Wrong checksum'}
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive=[IO.Compression.ZipFile]::OpenRead($zip)

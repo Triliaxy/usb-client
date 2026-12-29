@@ -2,8 +2,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {spawn} = require('node:child_process');
-const {once} = require('node:events');
 const {pipeline} = require('node:stream/promises');
 const {repo, offer} = require('./release.cjs');
 
@@ -20,6 +18,18 @@ async function download(response, dest, item) {
     }
   },fs.createWriteStream(dest,{flags:'wx',flush:true}));
   if (length!==item.size || hash.digest('hex')!==item.hash) throw Error('Integrity check failed');
+}
+function scheduleInstall(app,folder,item) {
+  const script=path.join(folder,'apply.ps1');
+  fs.copyFileSync(path.join(process.resourcesPath,'apply.ps1'),script,fs.constants.COPYFILE_EXCL);
+  // The Windows helper must run after Electron releases the App directory.
+  const execPath=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  fs.accessSync(execPath,fs.constants.X_OK);
+  app.relaunch({
+    execPath,
+    args:['-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','RemoteSigned',
+      '-File',script,'-Expected',item.hash,'-Tag',item.tag,'-ParentProcess',String(process.pid)],
+  });
 }
 async function check(win, current) {
   const {app,dialog,net}=require('electron');
@@ -51,14 +61,7 @@ async function check(win, current) {
       detail:'Termine tes travaux avant de continuer. Garde la clé branchée jusqu’au redémarrage.',
       buttons:['Fermer et installer','Annuler'],defaultId:1,cancelId:1});
     if (answer.response!==0 || win.isDestroyed()) return;
-    const script=path.join(folder,'apply.ps1');
-    fs.copyFileSync(path.join(process.resourcesPath,'apply.ps1'),script,fs.constants.COPYFILE_EXCL);
-    const child=spawn(path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
-      ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',script,
-       '-Expected',item.hash,'-Tag',item.tag,'-ParentProcess',String(process.pid)],
-      {cwd:root,windowsHide:true,detached:true,stdio:'ignore'});
-    await once(child,'spawn');
-    child.unref();
+    scheduleInstall(app,folder,item);
     started=true;
     app.quit();
   } catch {
@@ -78,4 +81,4 @@ function watch(current) {
     });
   });
 }
-module.exports={watch,download};
+module.exports={watch,download,scheduleInstall};
