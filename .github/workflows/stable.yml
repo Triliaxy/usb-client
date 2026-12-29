@@ -1,0 +1,132 @@
+name: Build stable USB client
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        type: boolean
+        description: Rebuild the current stable release with the next USB revision
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-usb
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    if: github.repository == 'Triliaxy/usb-client' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      sha: ${{ steps.detect.outputs.sha }}
+      version: ${{ steps.detect.outputs.version }}
+      setup: ${{ steps.detect.outputs.setup }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: node --test tests/release.test.mjs
+      - id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: node scripts/detect.mjs
+
+  windows:
+    needs: detect
+    if: needs.detect.outputs.tag != ''
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      USB_TAG: ${{ needs.detect.outputs.tag }}
+      USB_SHA: ${{ needs.detect.outputs.sha }}
+      USB_VERSION: ${{ needs.detect.outputs.version }}
+      SETUP_SHA: ${{ needs.detect.outputs.setup }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: pingdotgg/t3code
+          ref: ${{ needs.detect.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+      - name: Require exact sources and a clean patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          test "$(git rev-parse HEAD)" = "$USB_SHA"
+          git apply --check --ignore-space-change ../desktop.patch
+          git apply --ignore-space-change ../desktop.patch
+          test -f apps/desktop/src/app/PortableVault.ts
+          git diff --stat
+      - name: Prepare Windows resources
+        run: ./scripts/setup.ps1
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with:
+          node-version-file: upstream/package.json
+          cache: false
+          run-install: false
+      - name: Install locked desktop dependencies
+        working-directory: upstream
+        run: |
+          vp install --frozen-lockfile '--filter={./apps/desktop}...' --filter=@t3tools/shared... --filter=@t3tools/monorepo
+          if ($LASTEXITCODE) {throw 'Install failed'}
+          node apps/desktop/scripts/ensure-electron-runtime.mjs
+      - name: Test vault and desktop
+        run: |
+          node --test tests/portable-vault.test.mjs
+          if ($LASTEXITCODE) {throw 'Vault tests failed'}
+          Set-Location upstream/apps/desktop
+          vp test run src/app/DesktopEnvironment.test.ts src/app/DesktopClerk.test.ts src/settings/DesktopAppSettings.test.ts src/app/DesktopUserData.test.ts src/app/DesktopConnectionCatalogStore.test.ts src/app/DesktopApp.test.ts src/app/DesktopAppIdentity.test.ts src/app/DesktopCustomFrontend.test.ts --maxWorkers=2
+      - name: Package
+        run: node scripts/build.mjs
+      - name: Test packaged application and replacement
+        run: |
+          ./tests/replace.ps1
+          ./tests/smoke.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-zip
+          path: out/USB-Client-win-x64.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [detect, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-zip
+      - name: Publish only the verified Windows archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Triliaxy/usb-client
+          TAG: ${{ needs.detect.outputs.tag }}
+          UPSTREAM: ${{ needs.detect.outputs.sha }}
+        run: |
+          set -euo pipefail
+          zip=USB-Client-win-x64.zip
+          unzip -tq "$zip"
+          unzip -Z1 "$zip" | awk '/^USB-Client\/Data\/.+/ || !/^USB-Client\// {exit 1}'
+          sha256sum "$zip" > "$zip.sha256"
+          gh release create "$TAG" "$zip" "$zip.sha256" --draft --target "$GITHUB_SHA" --title "USB Client · $TAG" --notes "Usage personnel. Version Windows x64 non officielle dérivée de T3 Code, sans affiliation avec T3 Tools. Extraire entièrement et ouvrir launch.bat. Source https://github.com/pingdotgg/t3code/commit/$UPSTREAM"
+          gh release edit "$TAG" --draft=false --latest
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.immutable' | grep -Fx true

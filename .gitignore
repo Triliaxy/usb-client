@@ -1,0 +1,9 @@
+/upstream/
+/work/
+/out/
+/smoke/
+*.log
+*.env
+*.pem
+Data/
+*.zip

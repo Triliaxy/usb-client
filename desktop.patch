@@ -1,0 +1,949 @@
+diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
+index 7a5699a..f06a888 100644
+--- a/apps/desktop/src/app/DesktopApp.ts
++++ b/apps/desktop/src/app/DesktopApp.ts
+@@ -225,9 +225,10 @@ const startLocalBackend = Effect.gen(function* () {
+   yield* installDesktopIpcHandlers();
+   yield* logBootstrapInfo("bootstrap ipc handlers registered");
+   // Before any window: the preload merges these items before the app reads storage.
+-  yield* (yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage).load(
+-    yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath,
+-  );
++  if (!environment.isPortableMode)
++    yield* (yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage).load(
++      yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath,
++    );
+ 
+   if (!settings.localEnvironmentEnabled) {
+     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
+@@ -332,6 +333,11 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
+     return;
+   }
+ 
++  if (environment.isPortableMode) {
++    if (!(yield* Ref.get(state.quitting))) yield* desktopWindow.createMainIfBackendReady;
++    return;
++  }
++
+   // Register capture shortcuts and tray concurrently so window creation does not wait on OS APIs.
+   const snapShotInitFiber = yield* Effect.forkScoped(snapShot.initialize, {
+     startImmediately: true,
+@@ -396,7 +402,7 @@ const startup = Effect.gen(function* () {
+   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+   const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
+ 
+-  yield* shellEnvironment.installIntoProcess;
++  if (!environment.isPortableMode) yield* shellEnvironment.installIntoProcess;
+   const hasCommandLinePasswordStore =
+     preReadyElectronOptions.linuxPasswordStoreCommandLine !== null;
+   const linuxElectronOptions =
+@@ -462,8 +468,10 @@ const startup = Effect.gen(function* () {
+   yield* appIdentity.configure;
+   // Sets canInstallUpdates, which the backend bootstrap payload reads.
+   yield* updates.configure;
+-  yield* DesktopRemoteUpdates.listen;
+-  yield* DesktopStartupRecovery.listen;
++  if (!environment.isPortableMode) {
++    yield* DesktopRemoteUpdates.listen;
++    yield* DesktopStartupRecovery.listen;
++  }
+   // Resolve the saved frontend alongside the backend so the first window usually loads it.
+   const frontendStarted = yield* Effect.forkScoped(
+     (yield* DesktopCustomFrontend.DesktopCustomFrontend).start,
+diff --git a/apps/desktop/src/app/DesktopClerk.test.ts b/apps/desktop/src/app/DesktopClerk.test.ts
+index 01ba0db..781f1c8 100644
+--- a/apps/desktop/src/app/DesktopClerk.test.ts
++++ b/apps/desktop/src/app/DesktopClerk.test.ts
+@@ -2,6 +2,7 @@
+ import * as NodeFS from "node:fs";
+ import * as NodeHttp from "node:http";
+ import * as NodeOS from "node:os";
++import * as NodeURL from "node:url";
+ import * as NodePath from "node:path";
+ import * as NodePathLayer from "@effect/platform-node/NodePath";
+ import { codexAuthHandoffUrl, readCodexAuthDelivery } from "@t3tools/shared/codexAuthHandoff";
+@@ -310,7 +311,13 @@ describe("DesktopClerk", () => {
+       listeners.get("second-instance")!({}, ["t3", later]);
+       yield* Effect.promise(() => delivered.promise);
+ 
+-      assert.deepEqual(received, [launchPair, "file:///tmp/page.html", first, second, later]);
++      assert.deepEqual(received, [
++        launchPair,
++        NodeURL.pathToFileURL("/tmp/page.html").href,
++        first,
++        second,
++        later,
++      ]);
+     }).pipe(
+       Effect.scoped,
+       Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners)),
+diff --git a/apps/desktop/src/app/DesktopClerk.ts b/apps/desktop/src/app/DesktopClerk.ts
+index 259a3d8..a8e4edb 100644
+--- a/apps/desktop/src/app/DesktopClerk.ts
++++ b/apps/desktop/src/app/DesktopClerk.ts
+@@ -29,6 +29,8 @@ import * as DesktopUserData from "./DesktopUserData.ts";
+ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+ import * as DesktopState from "./DesktopState.ts";
+ import * as DesktopWebLinks from "./DesktopWebLinks.ts";
++import * as PortableMode from "./PortableMode.ts";
++import * as PortableStartup from "./PortableStartup.ts";
+ 
+ declare const __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: string | undefined;
+ 
+@@ -108,6 +110,15 @@ const decodeLaunchInstanceMetadata = Schema.decodeUnknownOption(
+ );
+ 
+ function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean) {
++  // Clerk's renderer option also claims the Windows URL handler. The app already
++  // registered its internal scheme in DesktopPreReadyPlatform.
++  if (PortableMode.vault) {
++    return createClerkBridge({
++      storage: PortableMode.vault.tokenStorage(),
++      manageSingleInstanceLock: false,
++      passkeys: true,
++    });
++  }
+   return createClerkBridge({
+     storage: storage({ path: tokenDirectory }),
+     manageSingleInstanceLock: false,
+@@ -179,6 +190,16 @@ export const make = Effect.gen(function* () {
+     handleOpenFile(file);
+   });
+ 
++  const vault = PortableMode.vault;
++  if (vault) {
++    const unlocked = yield* Effect.promise(() => PortableStartup.unlock(vault));
++    if (!unlocked) {
++      yield* electronApp.quit;
++      return yield* Effect.interrupt;
++    }
++    yield* Effect.addFinalizer(() => Effect.sync(() => vault.lock()));
++  }
++
+   yield* Effect.acquireRelease(
+     Effect.try({
+       try: () =>
+@@ -334,7 +355,8 @@ export const make = Effect.gen(function* () {
+         return true;
+       };
+       const args = yield* HostProcess.Arguments;
+-      args.some((value) => startProviderAuthHandoff(value) || openAppLink(value));
++      if (!environment.isPortableMode)
++        args.some((value) => startProviderAuthHandoff(value) || openAppLink(value));
+       const openWebLink = (url: string) => {
+         if (!DesktopWebLinks.isWebLink(url)) return false;
+         void runPromise(webLinks.receive(url));
+@@ -353,6 +375,15 @@ export const make = Effect.gen(function* () {
+       const appSchemePrefix = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://`;
+       let relaunchAfterQuit = false;
+       handleSecondInstance = (argv, additionalData) => {
++        if (environment.isPortableMode) {
++          void runPromise(
++            Effect.gen(function* () {
++              const mainWindow = yield* electronWindow.currentMainOrFirst;
++              if (Option.isSome(mainWindow)) yield* electronWindow.reveal(mainWindow.value);
++            }),
++          );
++          return;
++        }
+         // dev-electron.mjs tags its launches. One that lost the single-instance lock to a
+         // window still running must not pull that window forward.
+         if (argv?.includes(DEV_SUPERVISED_LAUNCH_FLAG)) return;
+diff --git a/apps/desktop/src/app/DesktopCliCommand.ts b/apps/desktop/src/app/DesktopCliCommand.ts
+index 498a337..62290d4 100644
+--- a/apps/desktop/src/app/DesktopCliCommand.ts
++++ b/apps/desktop/src/app/DesktopCliCommand.ts
+@@ -263,6 +263,23 @@ export class DesktopCliCommand extends Context.Service<
+ 
+ export const make = Effect.gen(function* () {
+   const environment = yield* DesktopEnvironment.DesktopEnvironment;
++  if (environment.isPortableMode) {
++    const unavailable = Effect.fail(
++      new DesktopCliCommandError({ message: "CLI installation is unavailable in portable mode." }),
++    );
++    return DesktopCliCommand.of({
++      state: Effect.succeed({
++        supported: false,
++        installedPath: null,
++        onPath: false,
++        launcherPath: null,
++      }),
++      install: unavailable,
++      uninstall: unavailable,
++      addToPath: unavailable,
++      installOnFirstLaunch: Effect.void,
++    });
++  }
+   const fs = yield* FileSystem.FileSystem;
+   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+   // Read the live env: shell discovery patches PATH after startup, and Windows variable
+diff --git a/apps/desktop/src/app/DesktopConnectionCatalogStore.test.ts b/apps/desktop/src/app/DesktopConnectionCatalogStore.test.ts
+index eefdf19..1f2ae23 100644
+--- a/apps/desktop/src/app/DesktopConnectionCatalogStore.test.ts
++++ b/apps/desktop/src/app/DesktopConnectionCatalogStore.test.ts
+@@ -109,6 +109,29 @@ describe("DesktopConnectionCatalogStore", () => {
+   const emptyCatalog =
+     '{"schemaVersion":1,"targets":[],"profiles":[],"credentials":[],"remoteDpopTokens":[],"disabledEnvironmentIds":[]}';
+ 
++  it.effect("never replaces a damaged portable catalog with an empty one", () =>
++    withStore(
++      Effect.gen(function* () {
++        const environment = yield* DesktopEnvironment.DesktopEnvironment;
++        const fs = yield* FileSystem.FileSystem;
++        const file = environment.path.join(environment.stateDir, "connection-catalog.json");
++        yield* fs.makeDirectory(environment.stateDir, { recursive: true });
++        const store = yield* DesktopConnectionCatalogStore.make.pipe(
++          Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
++            ...environment,
++            isPortableMode: true,
++          }),
++        );
++        for (const damaged of ["{", '{"version":1,"encryptedCatalog":"ZmFrZQ=="}']) {
++          yield* fs.writeFileString(file, damaged);
++          assert.isTrue(yield* Effect.isFailure(store.get));
++          assert.isTrue(yield* Effect.isFailure(store.set(emptyCatalog)));
++          assert.equal(yield* fs.readFileString(file), damaged);
++        }
++      }),
++    ),
++  );
++
+   it.effect("persists and reads an encrypted connection catalog", () =>
+     withStore(
+       Effect.gen(function* () {
+diff --git a/apps/desktop/src/app/DesktopConnectionCatalogStore.ts b/apps/desktop/src/app/DesktopConnectionCatalogStore.ts
+index 5f5de76..5f3faeb 100644
+--- a/apps/desktop/src/app/DesktopConnectionCatalogStore.ts
++++ b/apps/desktop/src/app/DesktopConnectionCatalogStore.ts
+@@ -73,6 +73,7 @@ const DesktopConnectionCatalogStoreMigrationOperation = Schema.Literals([
+ const DesktopConnectionCatalogStoreProtectionOperation = Schema.Literals([
+   "check-encryption-availability",
+   "encrypt-catalog",
++  "decrypt-catalog",
+ ]);
+ 
+ export class DesktopConnectionCatalogStoreWriteError extends Schema.TaggedError<DesktopConnectionCatalogStoreWriteError>()(
+@@ -492,9 +493,17 @@ export const make = Effect.gen(function* () {
+         Effect.asSome,
+         Effect.catchTags({
+           ElectronSafeStorageDecryptError: (error) =>
+-            preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
+-              Effect.as(Option.none<string>()),
+-            ),
++            environment.isPortableMode
++              ? Effect.fail(
++                  new DesktopConnectionCatalogStoreProtectionError({
++                    operation: "decrypt-catalog",
++                    catalogPath,
++                    cause: error,
++                  }),
++                )
++              : preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
++                  Effect.as(Option.none<string>()),
++                ),
+         }),
+       );
+     },
+@@ -573,7 +582,21 @@ export const make = Effect.gen(function* () {
+       if (!(yield* encryptionAvailable)) {
+         return false;
+       }
+-      yield* keepUnreadableCatalog;
++      if (environment.isPortableMode) {
++        yield* readDocument(fileSystem, catalogPath).pipe(
++          Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: decryptDocument })),
++          Effect.mapError(
++            (cause) =>
++              new DesktopConnectionCatalogStoreProtectionError({
++                operation: "decrypt-catalog",
++                catalogPath,
++                cause,
++              }),
++          ),
++        );
++      } else {
++        yield* keepUnreadableCatalog;
++      }
+       yield* writeCatalog(catalog);
+       return true;
+     }),
+diff --git a/apps/desktop/src/app/DesktopCustomFrontend.ts b/apps/desktop/src/app/DesktopCustomFrontend.ts
+index 92c8ca5..c380b73 100644
+--- a/apps/desktop/src/app/DesktopCustomFrontend.ts
++++ b/apps/desktop/src/app/DesktopCustomFrontend.ts
+@@ -15,6 +15,7 @@ import { openDevFrontend, type ProxySource } from "../electron/FrontendServer.ts
+ import { m } from "../i18n/messages.ts";
+ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+ import * as DesktopWindow from "../window/DesktopWindow.ts";
++import { PORTABLE_BUILD } from "./PortableMode.ts";
+ 
+ type Selection = DesktopAppSettings.CustomFrontend;
+ type FrontendInput = { readonly server: string } | { readonly directory: string };
+@@ -161,6 +162,7 @@ const make = Effect.gen(function* () {
+ 
+   const choose = Effect.fn("desktop.customFrontend.choose")(
+     function* (input: FrontendInput, approve: (candidate: Selection) => Effect.Effect<boolean>) {
++      if (PORTABLE_BUILD) return m(msg("Could not save the frontend preference"));
+       const next = yield* Effect.acquireRelease(
+         open(input),
+         (candidate) => (candidate && candidate.source !== current ? candidate.cancel : Effect.void),
+diff --git a/apps/desktop/src/app/DesktopEnvironment.ts b/apps/desktop/src/app/DesktopEnvironment.ts
+index 97b8ff4..9fd25c7 100644
+--- a/apps/desktop/src/app/DesktopEnvironment.ts
++++ b/apps/desktop/src/app/DesktopEnvironment.ts
+@@ -16,6 +16,7 @@ import * as DesktopConfig from "./DesktopConfig.ts";
+ import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
+ import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
+ import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
++import * as PortableMode from "./PortableMode.ts";
+ import { CLIENT_SETTINGS_FILE_NAME } from "@t3tools/shared/clientSettingsFile";
+ import type { OtlpProtocol } from "@t3tools/shared/observability";
+ 
+@@ -46,6 +47,7 @@ export class DesktopEnvironment extends Context.Service<
+     readonly homeDirectory: string;
+     readonly appDataDirectory: string;
+     readonly userDataDirectoryOverride: string | undefined;
++    readonly isPortableMode?: boolean;
+     readonly baseDir: string;
+     readonly configuredT3Home: Option.Option<string>;
+     readonly stateDir: string;
+@@ -165,6 +167,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
+     joinPath: path.join,
+     t3Home: config.t3Home,
+   });
++  const isPortableMode = PortableMode.PORTABLE_BUILD;
+   const rootDir = path.resolve(input.dirname, "../../..");
+   const appRoot = input.isPackaged ? input.appPath : rootDir;
+   const serverRoot =
+@@ -175,7 +178,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
+     isDevelopment,
+     appVersion: input.appVersion,
+   });
+-  const displayName = branding.displayName;
++  const displayName = isPortableMode ? "USB Client" : branding.displayName;
+   const stateDir = resolveDesktopStateDir({
+     baseDir,
+     isDevelopment,
+@@ -200,9 +203,11 @@ const make = Effect.fn("desktop.environment.make")(function* (
+     resourcesPath,
+     homeDirectory,
+     appDataDirectory,
+-    userDataDirectoryOverride: isDevelopment
+-      ? Option.getOrUndefined(config.userDataDirectoryOverride)
+-      : undefined,
++    userDataDirectoryOverride:
++      isDevelopment || isPortableMode
++        ? Option.getOrUndefined(config.userDataDirectoryOverride)
++        : undefined,
++    isPortableMode,
+     baseDir,
+     configuredT3Home: config.t3Home,
+     stateDir,
+@@ -234,11 +239,13 @@ const make = Effect.fn("desktop.environment.make")(function* (
+     otlpExportIntervalMs: config.otlpExportIntervalMs,
+     otlpHeaders: config.otlpHeaders,
+     otlpProtocol: config.otlpProtocol,
+-    branding,
++    branding: isPortableMode ? { ...branding, baseName: displayName, displayName } : branding,
+     displayName,
+-    appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
+-      isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
+-    ),
++    appUserModelId: isPortableMode
++      ? PortableMode.PORTABLE_APP_USER_MODEL_ID
++      : Option.getOrElse(config.appUserModelIdOverride, () =>
++          isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
++        ),
+     linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+     linuxApplicationsDir,
+     desktopLauncherPath: config.desktopLauncherPath,
+diff --git a/apps/desktop/src/app/DesktopUserData.ts b/apps/desktop/src/app/DesktopUserData.ts
+index a96d98c..55d059e 100644
+--- a/apps/desktop/src/app/DesktopUserData.ts
++++ b/apps/desktop/src/app/DesktopUserData.ts
+@@ -36,11 +36,18 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
+     readonly appDataDirectory: string;
+     readonly userDataDirectoryOverride?: string | undefined;
+     readonly isDevelopment: boolean;
++    readonly isPortableMode?: boolean;
+     readonly platform: NodeJS.Platform;
+   }) {
+     const fs = yield* FileSystem.FileSystem;
+     const path = yield* Path.Path;
+-    if (input.isDevelopment && input.userDataDirectoryOverride !== undefined) {
++    if (input.isPortableMode && !input.userDataDirectoryOverride) {
++      return yield* Effect.die(new Error("Missing portable profile"));
++    }
++    if (
++      (input.isDevelopment || input.isPortableMode) &&
++      input.userDataDirectoryOverride !== undefined
++    ) {
+       return path.resolve(input.userDataDirectoryOverride);
+     }
+     const names = input.isDevelopment
+diff --git a/apps/desktop/src/app/PortableMode.ts b/apps/desktop/src/app/PortableMode.ts
+new file mode 100644
+index 0000000..d768517
+--- /dev/null
++++ b/apps/desktop/src/app/PortableMode.ts
+@@ -0,0 +1,10 @@
++// oxlint-disable effecttsgo/node-builtin-import -- Resolve the USB root before Electron or Effect starts.
++import * as NodePath from "node:path";
++import { PortableVault } from "./PortableVault.ts";
++
++declare const __T3CODE_USB_BUILD__: boolean;
++export const PORTABLE_BUILD = typeof __T3CODE_USB_BUILD__ !== "undefined" && __T3CODE_USB_BUILD__;
++export const PORTABLE_APP_USER_MODEL_ID = "io.github.triliaxy.usbclient";
++export const vault = PORTABLE_BUILD
++  ? new PortableVault(NodePath.resolve(NodePath.dirname(process.execPath), "..", "Data"))
++  : undefined;
+diff --git a/apps/desktop/src/app/PortableStartup.ts b/apps/desktop/src/app/PortableStartup.ts
+new file mode 100644
+index 0000000..495ecc1
+--- /dev/null
++++ b/apps/desktop/src/app/PortableStartup.ts
+@@ -0,0 +1,104 @@
++import * as Electron from "electron";
++import type { PortableVault } from "./PortableVault.ts";
++
++const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8">
++<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'">
++<style>
++*{box-sizing:border-box}body{margin:0;padding:24px 30px;background:#17191e;color:#f6f7fb;font:14px "Segoe UI",sans-serif}
++h1{font-size:21px;margin:0 0 8px}p{color:#c3c8d3;margin:0 0 18px;line-height:1.5}
++input{display:block;width:100%;margin:5px 0 12px;padding:10px;border:1px solid #576072;border-radius:6px;background:#101217;color:white}
++input:focus-visible,button:focus-visible{outline:2px solid #9bbdff}
++button{font:inherit;padding:9px 16px;border:0;border-radius:6px;background:#353942;color:white}
++button[type=submit]{background:#abcaff;color:#111927;font-weight:600;float:right}
++#message{font-size:13px;color:#ffb7ab;min-height:36px;margin:0}
++</style></head><body><h1>USB Client <small>· non officiel</small></h1>
++<p id="info"></p><form autocomplete="off">
++<label>Phrase secrète<input id="phrase" type="password" maxlength="1024" autocomplete="off" required autofocus></label>
++<label id="repeat">Confirmation<input id="confirm" type="password" maxlength="1024" autocomplete="off"></label>
++<p id="message" role="alert"></p>
++<button type="button" id="cancel">Quitter</button><button type="submit" id="submit"></button>
++</form></body></html>`;
++
++// Only the isolated, in-memory form holds the passphrase. No IPC handler or Node access is exposed.
++async function prompt(mode: "create" | "unlock", retry: boolean) {
++  const title = mode === "create" ? "Créer le coffre" : "Déverrouiller";
++  const win = new Electron.BrowserWindow({
++    title: "USB Client - " + title,
++    width: 460,
++    height: mode === "create" ? 415 : 335,
++    useContentSize: true,
++    show: false,
++    resizable: false,
++    autoHideMenuBar: true,
++    backgroundColor: "#17191e",
++    webPreferences: {
++      partition: "portable-unlock",
++      sandbox: true,
++      nodeIntegration: false,
++      contextIsolation: true,
++      devTools: false,
++      spellcheck: false,
++      webSecurity: true,
++    },
++  });
++  win.removeMenu();
++  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
++  win.webContents.on("will-navigate", (event) => event.preventDefault());
++  try {
++    await win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
++    const response = win.webContents.executeJavaScript(`new Promise(resolve => {
++      const field = id => document.getElementById(id);
++      const create = ${mode === "create"};
++      field('submit').textContent = create ? "Créer le coffre" : "Déverrouiller";
++      field('repeat').hidden = !create;
++      field('info').textContent = create
++        ? "Protège tes identifiants avec au moins 8 caractères. En cas de perte, la phrase ne pourra pas être récupérée."
++        : "Saisis la phrase secrète de cette clé USB.";
++      if (${retry}) field('message').textContent = "Phrase incorrecte ou coffre endommagé.";
++      field('cancel').onclick = () => resolve(null);
++      document.onkeydown = e => { if (e.key === 'Escape') resolve(null); };
++      document.querySelector('form').onsubmit = e => {
++        e.preventDefault();
++        const value = field('phrase').value;
++        if (create && value.length < 8) { field('message').textContent = "8 caractères minimum."; return; }
++        if (create && value !== field('confirm').value) { field('message').textContent = "Les deux phrases sont différentes."; return; }
++        field('phrase').value = field('confirm').value = '';
++        resolve(value);
++      };
++      field('phrase').focus();
++    })`);
++    win.show();
++    const value: unknown = await Promise.race([
++      response,
++      new Promise<null>((resolve) => win.once("closed", () => resolve(null))),
++    ]);
++    return typeof value === "string" ? value : null;
++  } finally {
++    if (!win.isDestroyed()) win.destroy();
++  }
++}
++
++export async function unlock(vault: PortableVault) {
++  await Electron.app.whenReady();
++  // Closing this dialog must not quit Electron before the desktop lifecycle is installed.
++  Electron.app.on("window-all-closed", () => undefined);
++  Electron.app.once("will-quit", () => vault.lock());
++  try {
++    const mode = vault.mode();
++    for (let attempt = 0; attempt < 5; attempt++) {
++      const phrase = await prompt(mode, attempt > 0);
++      if (phrase === null) return false;
++      if (mode === "create") vault.create(phrase);
++      else if (!vault.unlock(phrase)) continue;
++      vault.tokenStorage();
++      return true;
++    }
++  } catch {
++    vault.lock();
++  }
++  Electron.dialog.showErrorBox(
++    "USB Client",
++    "Impossible d’ouvrir le coffre. Vérifie la phrase et l’intégrité du dossier Data. Conserve une copie de ce dossier avant toute réparation.",
++  );
++  return false;
++}
+diff --git a/apps/desktop/src/app/PortableVault.ts b/apps/desktop/src/app/PortableVault.ts
+new file mode 100644
+index 0000000..db2b7c1
+--- /dev/null
++++ b/apps/desktop/src/app/PortableVault.ts
+@@ -0,0 +1,200 @@
++// oxlint-disable effecttsgo/node-builtin-import -- Synchronous main-process storage adapter for Clerk and Electron.
++import * as NodeCrypto from "node:crypto";
++import * as NodeFS from "node:fs";
++import * as NodePath from "node:path";
++import type { TokenStorage } from "@clerk/electron";
++
++const kdf = { name: "scrypt", N: 32768, r: 8, p: 1, keyLength: 32 } as const;
++const verifier = "t3code-portable-vault-v1";
++
++function derive(passphrase: string, salt: Buffer) {
++  return NodeCrypto.scryptSync(passphrase, salt, 32, {
++    N: kdf.N,
++    r: kdf.r,
++    p: kdf.p,
++    maxmem: 67108864,
++  });
++}
++
++function seal(key: Buffer, value: string) {
++  const nonce = NodeCrypto.randomBytes(12);
++  const cipher = NodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
++  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
++  return { nonce, tag: cipher.getAuthTag(), ciphertext };
++}
++
++function open(key: Buffer, nonce: Buffer, tag: Buffer, ciphertext: Buffer) {
++  const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: 16 });
++  decipher.setAuthTag(tag);
++  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
++}
++
++function bytes(value: unknown, length?: number) {
++  if (typeof value !== "string") throw new Error("Invalid vault record");
++  const buffer = Buffer.from(value, "base64");
++  if (buffer.toString("base64") !== value || (length !== undefined && buffer.length !== length))
++    throw new Error("Invalid vault record");
++  return buffer;
++}
++
++function read(file: string) {
++  try {
++    return NodeFS.readFileSync(file, "utf8");
++  } catch (error) {
++    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
++    throw error;
++  }
++}
++
++// The Electron profile lock serializes writers. Do not retry an unsuccessful rename by truncating the destination.
++function replace(file: string, contents: string) {
++  const staging = file + "." + NodeCrypto.randomUUID() + ".tmp";
++  try {
++    NodeFS.writeFileSync(staging, contents, { flag: "wx", flush: true, mode: 0o600 });
++    NodeFS.renameSync(staging, file);
++  } finally {
++    NodeFS.rmSync(staging, { force: true });
++  }
++}
++
++export class PortableVault {
++  readonly file: string;
++  readonly state: string;
++  readonly tokenFile: string;
++  #key: Buffer | undefined;
++
++  readonly data: string;
++  constructor(data: string) {
++    this.data = data;
++    this.file = NodePath.join(data, "portable-vault.json");
++    this.state = NodePath.join(data, "userdata");
++    this.tokenFile = NodePath.join(this.state, "clerk", "portable-tokens.v1");
++  }
++
++  get isUnlocked() {
++    return this.#key !== undefined;
++  }
++
++  private key() {
++    if (!this.#key) throw new Error("Portable vault locked");
++    return this.#key;
++  }
++
++  lock() {
++    this.#key?.fill(0);
++    this.#key = undefined;
++  }
++
++  // Never start a second profile beside the old launcher's Data/userdata/userdata.
++  mode() {
++    if (NodeFS.existsSync(NodePath.join(this.state, "userdata"))) throw new Error("Legacy profile");
++    if (read(this.file) !== null) return "unlock";
++    if (
++      NodeFS.readdirSync(this.state).length ||
++      NodeFS.readdirSync(this.data).some(
++        (name) => name.startsWith("portable-vault.") || name === "initialized",
++      )
++    )
++      throw new Error("Missing vault for existing profile");
++    return "create";
++  }
++
++  create(passphrase: string) {
++    if (this.mode() !== "create" || passphrase.length < 8) throw new Error("Creation refused");
++    const salt = NodeCrypto.randomBytes(16);
++    const key = derive(passphrase, salt);
++    try {
++      const sealed = seal(key, verifier);
++      const contents = JSON.stringify({
++        version: 1,
++        kdf,
++        salt: salt.toString("base64"),
++        verifier: {
++          nonce: sealed.nonce.toString("base64"),
++          tag: sealed.tag.toString("base64"),
++          ciphertext: sealed.ciphertext.toString("base64"),
++        },
++      });
++      replace(this.file, contents);
++      NodeFS.writeFileSync(NodePath.join(this.data, "initialized"), "1", {
++        flag: "wx",
++        flush: true,
++      });
++      this.#key = key;
++    } finally {
++      if (this.#key !== key) key.fill(0);
++    }
++  }
++
++  unlock(passphrase: string) {
++    this.lock();
++    const document = JSON.parse(read(this.file) ?? "null");
++    if (document?.version !== 1 || Object.entries(kdf).some(([k, v]) => document.kdf?.[k] !== v))
++      throw new Error("Unsupported vault parameters");
++    const nonce = bytes(document.verifier?.nonce, 12);
++    const tag = bytes(document.verifier?.tag, 16);
++    const ciphertext = bytes(document.verifier?.ciphertext, Buffer.byteLength(verifier));
++    const key = derive(passphrase, bytes(document.salt, 16));
++    try {
++      if (open(key, nonce, tag, ciphertext) !== verifier) return false;
++      this.#key = key;
++      return true;
++    } catch {
++      return false;
++    } finally {
++      if (!this.isUnlocked) key.fill(0);
++    }
++  }
++
++  encryptString(value: string) {
++    const { nonce, tag, ciphertext } = seal(this.key(), value);
++    return Buffer.concat([Buffer.from([1]), nonce, tag, ciphertext]);
++  }
++
++  decryptString(record: Uint8Array) {
++    const blob = Buffer.from(record);
++    if (blob.length < 29 || blob[0] !== 1) throw new Error("Invalid vault record");
++    return open(this.key(), blob.subarray(1, 13), blob.subarray(13, 29), blob.subarray(29));
++  }
++
++  // One authenticated document covers both Clerk's token names and values.
++  tokenStorage(): TokenStorage {
++    this.key();
++    const dir = NodePath.dirname(this.tokenFile);
++    NodeFS.mkdirSync(dir, { recursive: true });
++    if (NodeFS.lstatSync(dir).isSymbolicLink()) throw new Error("Clerk directory redirected");
++    const load = () => {
++      this.key();
++      const contents = read(this.tokenFile);
++      if (contents === null) {
++        if (NodeFS.readdirSync(dir).length !== 0) throw new Error("Incomplete Clerk store");
++        return new Map<string, string>();
++      }
++      const records: unknown = JSON.parse(this.decryptString(bytes(contents)));
++      if (
++        !Array.isArray(records) ||
++        !records.every(
++          (entry) =>
++            Array.isArray(entry) &&
++            entry.length === 2 &&
++            entry.every((item) => typeof item === "string"),
++        )
++      )
++        throw new Error("Invalid Clerk store");
++      return new Map<string, string>(records);
++    };
++    const save = (items: Map<string, string>) =>
++      replace(this.tokenFile, this.encryptString(JSON.stringify([...items])).toString("base64"));
++    load();
++    return {
++      getItem: (key) => load().get(key) ?? null,
++      setItem: (key, value) => {
++        save(load().set(key, value));
++      },
++      removeItem: (key) => {
++        const items = load();
++        if (items.delete(key)) save(items);
++      },
++    };
++  }
++}
+diff --git a/apps/desktop/src/boot.ts b/apps/desktop/src/boot.ts
+index f2524f2..3a16ae4 100644
+--- a/apps/desktop/src/boot.ts
++++ b/apps/desktop/src/boot.ts
+@@ -1,2 +1,59 @@
+-require("./compileCache.cjs");
+-require("./main.cjs");
++// oxlint-disable effecttsgo/node-builtin-import -- The USB profile must be selected synchronously before loading the desktop runtime.
++import * as NodeFS from "node:fs";
++import * as NodePath from "node:path";
++import { app, dialog } from "electron";
++import { PORTABLE_APP_USER_MODEL_ID, vault } from "./app/PortableMode.ts";
++
++function preparePortableProfile(data: string) {
++  const profile = NodePath.join(data, "profile");
++  const temporary = NodePath.join(data, "tmp");
++  if (
++    process.env.T3CODE_PORTABLE !== "true" ||
++    process.env.T3CODE_HOME !== data ||
++    process.env.T3CODE_DESKTOP_USER_DATA_DIR !== profile ||
++    NodePath.basename(NodePath.dirname(process.execPath)).toLowerCase() !== "app"
++  ) {
++    throw new Error("Launcher required");
++  }
++  for (const dir of [data, profile, temporary, NodePath.join(data, "userdata")]) {
++    NodeFS.mkdirSync(dir, { recursive: true });
++    if (NodeFS.lstatSync(dir).isSymbolicLink()) throw new Error("Profile redirection refused");
++    const probe = NodeFS.mkdtempSync(NodePath.join(dir, ".write-"));
++    NodeFS.rmdirSync(probe);
++  }
++  for (const key of Object.keys(process.env)) {
++    if (/^(T3CODE_|VITE_|ELECTRON_START_URL)/i.test(key)) delete process.env[key];
++  }
++  Object.assign(process.env, {
++    T3CODE_PORTABLE: "true",
++    T3CODE_HOME: data,
++    T3CODE_DESKTOP_USER_DATA_DIR: profile,
++    T3CODE_DISABLE_AUTO_UPDATE: "true",
++    TEMP: temporary,
++    TMP: temporary,
++  });
++  app.setPath("userData", profile);
++  app.setPath("sessionData", profile);
++  app.setPath("temp", temporary);
++  app.setPath("crashDumps", NodePath.join(temporary, "crashes"));
++  app.setAppLogsPath(NodePath.join(temporary, "electron-logs"));
++  app.setAppUserModelId(PORTABLE_APP_USER_MODEL_ID);
++}
++
++function boot() {
++  if (vault) {
++    try {
++      preparePortableProfile(vault.data);
++    } catch {
++      dialog.showErrorBox(
++        "USB Client",
++        "Utilise launch.bat. Vérifie que le dossier Data de la clé est accessible en écriture. Aucun profil de secours ne sera utilisé.",
++      );
++      app.exit(1);
++      return;
++    }
++  }
++  require("./compileCache.cjs");
++  require("./main.cjs");
++}
++boot();
+diff --git a/apps/desktop/src/electron/ElectronSafeStorage.ts b/apps/desktop/src/electron/ElectronSafeStorage.ts
+index 39d12eb..1d9ecc5 100644
+--- a/apps/desktop/src/electron/ElectronSafeStorage.ts
++++ b/apps/desktop/src/electron/ElectronSafeStorage.ts
+@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
+ import * as Schema from "effect/Schema";
+ 
+ import * as Electron from "electron";
++import { vault } from "../app/PortableMode.ts";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ 
+ const electronSafeStorageErrorFields = {
+@@ -64,18 +65,21 @@ export const make = Effect.gen(function* () {
+ 
+   return ElectronSafeStorage.of({
+     isEncryptionAvailable: Effect.try({
+-      try: () => Electron.safeStorage.isEncryptionAvailable(),
++      try: () => (vault ? vault.isUnlocked : Electron.safeStorage.isEncryptionAvailable()),
+       catch: (cause) => new ElectronSafeStorageAvailabilityError({ cause }),
+     }),
+     encryptString: Effect.fn("ElectronSafeStorage.encryptString")(function (value) {
+       return Effect.try({
+-        try: () => Electron.safeStorage.encryptString(value),
++        try: () => (vault ? vault.encryptString(value) : Electron.safeStorage.encryptString(value)),
+         catch: (cause) => new ElectronSafeStorageEncryptError({ cause }),
+       });
+     }),
+     decryptString: Effect.fn("ElectronSafeStorage.decryptString")(function (value) {
+       return Effect.try({
+-        try: () => Electron.safeStorage.decryptString(Buffer.from(value)),
++        try: () =>
++          vault
++            ? vault.decryptString(value)
++            : Electron.safeStorage.decryptString(Buffer.from(value)),
+         catch: (cause) => new ElectronSafeStorageDecryptError({ cause }),
+       });
+     }),
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+index 7340f1f..3d90072 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+@@ -96,6 +96,41 @@ function writeSettingsPatch(patch: typeof DesktopSettingsPatch.Type) {
+ }
+ 
+ describe("DesktopSettings", () => {
++  it.effect("keeps a portable client remote-only across changes and restarts", () =>
++    withSettings(
++      Effect.gen(function* () {
++        const environment = yield* DesktopEnvironment.DesktopEnvironment;
++        const fs = yield* FileSystem.FileSystem;
++        yield* fs.makeDirectory(environment.stateDir, { recursive: true });
++        yield* fs.writeFileString(
++          environment.desktopSettingsPath,
++          JSON.stringify({
++            localEnvironmentEnabled: false,
++            wslBackendEnabled: true,
++            wslOnly: true,
++            tailscaleServeEnabled: true,
++          }),
++        );
++        const settings = yield* DesktopAppSettings.make.pipe(
++          Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
++            ...environment,
++            isPortableMode: true,
++          }),
++        );
++        assert.isFalse((yield* settings.get).localEnvironmentEnabled);
++        assert.isFalse((yield* settings.load).wslBackendEnabled);
++        assert.isFalse((yield* settings.setLocalEnvironmentEnabled(true)).changed);
++        assert.isFalse((yield* settings.setWslOnly(true)).changed);
++        const bounds = { x: 11, y: 22, width: 900, height: 600 };
++        yield* settings.setMainWindowBounds(bounds, false);
++        const restored = yield* settings.load;
++        assert.deepEqual(restored.mainWindowBounds, bounds);
++        assert.isFalse(restored.localEnvironmentEnabled);
++        assert.isFalse(restored.wslOnly);
++        assert.isFalse(restored.tailscaleServeEnabled);
++      }),
++    ),
++  );
+   it.effect(
+     "persists disabling and re-enabling local execution without clearing backend settings",
+     () =>
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
+index 8b92cff..80c1731 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.ts
+@@ -512,10 +512,33 @@ export const make = Effect.gen(function* () {
+   // Writing over a settings file we could not read would erase the preferences it holds.
+   const persistenceEnabled = yield* Ref.make(true);
+ 
++  // Portable mode is remote-only: the local agent server, WSL backend, and any
++  // incoming listener must never start, regardless of what the settings file says.
++  const enforcePortableRemoteOnly = (settings: DesktopSettings): DesktopSettings =>
++    environment.isPortableMode &&
++    (settings.localEnvironmentEnabled ||
++      settings.wslBackendEnabled ||
++      settings.wslOnly ||
++      settings.customFrontend ||
++      settings.tailscaleServeEnabled ||
++      settings.serverExposureMode !== "local-only")
++      ? {
++          ...settings,
++          localEnvironmentEnabled: false,
++          wslBackendEnabled: false,
++          wslOnly: false,
++          customFrontend: null,
++          tailscaleServeEnabled: false,
++          serverExposureMode: "local-only",
++        }
++      : settings;
++
+   // Only the running backend sees a temporary fallback. Settings and disk keep the user's mode.
+-  const getPreferences = Effect.map(SynchronizedRef.get(settingsRef), (state) => state.settings);
++  const getPreferences = Effect.map(SynchronizedRef.get(settingsRef), (state) =>
++    enforcePortableRemoteOnly(state.settings),
++  );
+   const get = Effect.map(SynchronizedRef.get(settingsRef), ({ settings, windowsForLaunch }) =>
+-    windowsForLaunch ? applyWslWindowsFallback(settings) : settings,
++    enforcePortableRemoteOnly(windowsForLaunch ? applyWslWindowsFallback(settings) : settings),
+   );
+ 
+   const persist = (
+@@ -523,7 +546,11 @@ export const make = Effect.gen(function* () {
+     mode: "settings" | "wsl-mode" = "settings",
+   ): Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError> =>
+     SynchronizedRef.modifyEffect(settingsRef, (state) => {
+-      const nextSettings = update(state.settings);
++      const updated = update(state.settings);
++      const nextSettings = enforcePortableRemoteOnly(updated);
++      if (updated !== nextSettings) {
++        return Effect.succeed([settingsChange(state.settings, false), state] as const);
++      }
+       const windowsForLaunch = mode !== "wsl-mode" && state.windowsForLaunch;
+       if (nextSettings === state.settings && windowsForLaunch === state.windowsForLaunch) {
+         return Effect.succeed([settingsChange(state.settings, false), state] as const);
+@@ -573,6 +600,7 @@ export const make = Effect.gen(function* () {
+             Effect.as(resolveDefaultDesktopSettings(environment.appVersion)),
+           ),
+         ),
++        Effect.map(enforcePortableRemoteOnly),
+       );
+       yield* SynchronizedRef.set(settingsRef, { settings, windowsForLaunch: false });
+       return settings;
+diff --git a/apps/desktop/vite.config.ts b/apps/desktop/vite.config.ts
+index 86d333f..2356d72 100644
+--- a/apps/desktop/vite.config.ts
++++ b/apps/desktop/vite.config.ts
+@@ -30,7 +30,11 @@ const connectConfig: DesktopBridge["connectConfig"] =
+   clerkPublishableKey && clerkJwtTemplate && relayUrl
+     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }
+     : null;
++const usbBuild = process.env.T3CODE_BUILD_USB === "true";
++if (usbBuild && !connectConfig)
++  throw new Error("USB build requires the public T3 Connect configuration.");
+ const publicConfigDefine = {
++  __T3CODE_USB_BUILD__: JSON.stringify(usbBuild),
+   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
+   __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
+ };
+@@ -170,6 +174,7 @@ export default defineConfig({
+       dts: false,
+       sourcemap: true,
+       outExtensions: () => ({ js: ".cjs" }),
++      define: publicConfigDefine,
+       entry: ["src/boot.ts", "src/compileCache.ts", "src/serverCompileCache.ts"],
+       clean: false,
+       deps: {
