@@ -68,8 +68,8 @@ jobs:
           set -euo pipefail
           cd upstream
           test "$(git rev-parse HEAD)" = "$USB_SHA"
-          git apply --check --ignore-space-change ../desktop.patch
-          git apply --ignore-space-change ../desktop.patch
+          git apply --check ../desktop.patch
+          git apply ../desktop.patch
           test -f apps/desktop/src/app/PortableVault.ts
           git diff --stat
       - name: Prepare Windows resources
